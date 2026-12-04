@@ -49,6 +49,7 @@ export default class LiveEngineExtension extends Extension {
         this._starting = false;
         this._restartRequested = false;
         this._retiringWindowActors = new Set();
+        this._retiredWallpaperSources = new Map();
         this._fullscreenPaused = false;
         this._settings = null;
     }
@@ -219,10 +220,12 @@ export default class LiveEngineExtension extends Extension {
             if (this._fullscreenPaused)
                 nextPlayer.pause();
             this._fadeInBackgrounds();
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, WALLPAPER_ANIMATION_MS, () => {
+            const source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WALLPAPER_ANIMATION_MS, () => {
+                this._retiredWallpaperSources.delete(source);
                 this._destroyRetiredWallpaper(old);
                 return GLib.SOURCE_REMOVE;
             });
+            this._retiredWallpaperSources.set(source, old);
         } catch (err) {
             if (!old)
                 nextPlayer.destroy();
@@ -536,6 +539,11 @@ export default class LiveEngineExtension extends Extension {
     }
 
     _stopWallpaper() {
+        for (const [source, old] of this._retiredWallpaperSources) {
+            GLib.Source.remove(source);
+            this._destroyRetiredWallpaper(old);
+        }
+        this._retiredWallpaperSources.clear();
         Main.layoutManager.disconnectObject(this);
         Main.screenShield.disconnectObject(this);
         this._loginManager?.disconnectObject(this);
@@ -562,6 +570,7 @@ export default class LiveEngineExtension extends Extension {
     }
 
     disable() {
+        // Keep unlock-dialog mode enabled so the wallpaper remains visible on the lock screen.
         this._settings?.disconnectObject(this);
         this._stopWallpaper();
         this._resetState();
