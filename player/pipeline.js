@@ -16,6 +16,7 @@ export default class Pipeline {
         this._videoSink = null;
         this._volumeElement = null;
         this._volumeControl = null;
+        this._pauseTimeoutId = null;
 
         this._path = path;
         this._volume = volume;
@@ -225,16 +226,27 @@ export default class Pipeline {
     }
 
     play() {
+        if (this._pauseTimeoutId !== null) {
+            GLib.source_remove(this._pauseTimeoutId);
+            this._pauseTimeoutId = null;
+        }
         this.easeVolume(this._volume, FADE_DURATION_MS);
         this._pipeline.set_state(Gst.State.PLAYING);
     }
 
-    pause() {
+    mute() {
         this.easeVolume(0, FADE_DURATION_MS);
-        GLib.timeout_add(
+    }
+
+    pause() {
+        if (this._pauseTimeoutId !== null)
+            GLib.source_remove(this._pauseTimeoutId);
+        this.easeVolume(0, FADE_DURATION_MS);
+        this._pauseTimeoutId = GLib.timeout_add(
             GLib.PRIORITY_DEFAULT,
             FADE_DURATION_MS + 50,
             () => {
+                this._pauseTimeoutId = null;
                 const [ok, position] = this._pipeline.query_position(Gst.Format.TIME);
                 if (ok && position > 0) {
                     this._pipeline.seek_simple(
@@ -251,6 +263,11 @@ export default class Pipeline {
     }
 
     destroy() {
+        if (this._pauseTimeoutId !== null) {
+            GLib.source_remove(this._pauseTimeoutId);
+            this._pauseTimeoutId = null;
+        }
+
         if (this._bus) {
             this._bus.remove_signal_watch();
             this._bus = null;

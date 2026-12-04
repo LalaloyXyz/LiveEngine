@@ -13,14 +13,9 @@
             <default>0</default>
             <summary>Wallpaper video scaling mode</summary>
         </key>
-        <key name="background-video-looped" type="b">
+        <key name="lockscreen-enabled" type="b">
             <default>true</default>
-            <summary>Whether to loop the wallpaper video</summary>
-        </key>
-        <key name="background-audio-volume" type="i">
-            <range min="0" max="100" />
-            <default>0</default>
-            <summary>Wallpaper audio volume</summary>
+            <summary>Show the wallpaper on the lock screen</summary>
         </key>
     </schema>
 </schemalist>

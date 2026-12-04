@@ -2,10 +2,11 @@
   "name": "Live Engine",
   "description": "Desktop live wallpaper.",
   "uuid": "LiveEngine@LalaloyXyz",
-  "url": "https://github.com/LalaloyXyz/nowplay",
-  "version-name": "1.0.0",
+  "url": "https://github.com/LalaloyXyz/LiveEngine",
+  "version-name": "1.1.0",
   "settings-schema": "org.gnome.shell.extensions.liveengine",
-  "shell-version": ["46", "47", "48", "49", "50"],
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
+  "session-modes": ["user", "unlock-dialog"],
   "donations": {
     "buymeacoffee": "banditpetsw"
   }

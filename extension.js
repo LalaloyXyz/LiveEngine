@@ -5,6 +5,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import Shell from 'gi://Shell';
 import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 
 import {Keys, ScalingMode} from './enums.js';
 import {GstPlayerProcess} from './core/core_process.js';
@@ -17,7 +18,7 @@ import {sendErrorNotification} from './utils/notifications.js';
 import {WorkspaceIntegration} from './core/workspace_integration.js';
 
 const WINDOW_TIMEOUT = 10000;
-const WALLPAPER_ANIMATION_MS = 350;
+const WALLPAPER_ANIMATION_MS = 600;
 
 export default class LiveEngineExtension extends Extension {
     enable() {
@@ -27,6 +28,7 @@ export default class LiveEngineExtension extends Extension {
             'changed::general-enabled', () => this._syncEnabledState(),
             'changed::background-video-path', () => this._restartWallpaper(),
             'changed::background-video-scaling-mode', () => this._updateScalingMode(),
+            'changed::lockscreen-enabled', () => this._createLockscreenBackgrounds(),
             this,
         );
         this._syncEnabledState();
@@ -34,12 +36,19 @@ export default class LiveEngineExtension extends Extension {
 
     _resetState() {
         this._backgroundActors = [];
+        this._overviewBackgroundActors = [];
+        this._lockscreenBackgroundActors = [];
         this._windowActor = null;
         this._window = null;
         this._player = null;
+        this._pendingPlayer = null;
+        this._originalGetWindowActors = null;
+        this._filteredGetWindowActors = null;
         this._loginManager = null;
         this._workspaceIntegration = null;
         this._starting = false;
+        this._restartRequested = false;
+        this._retiringWindowActors = new Set();
         this._fullscreenPaused = false;
         this._settings = null;
     }
@@ -56,8 +65,17 @@ export default class LiveEngineExtension extends Extension {
         if (!this._settings.get_boolean(Keys.ENABLED))
             return;
 
-        this._stopWallpaper();
-        this._startWallpaper().catch(err => logError(err));
+        if (this._starting) {
+            this._restartRequested = true;
+            return;
+        }
+        if (!this._player) {
+            this._startWallpaper().catch(err => logError(err));
+            return;
+        }
+
+        this._replaceWallpaper(this._settings.get_string(Keys.VIDEO_PATH))
+            .catch(err => logError(err));
     }
 
     _updateScalingMode() {
@@ -66,9 +84,9 @@ export default class LiveEngineExtension extends Extension {
 
         this._scalingMode = this._settings.get_int(Keys.SCALING_MODE);
         this._createBackgrounds();
-        this._workspaceIntegration?.setSource(
-            this._backgroundActors[Main.layoutManager.primaryIndex]
-        );
+        this._createLockscreenBackgrounds();
+        this._workspaceIntegration?.setSource(this._backgroundActors);
+        this._fadeInBackgrounds();
     }
 
     async _startWallpaper() {
@@ -92,25 +110,13 @@ export default class LiveEngineExtension extends Extension {
         }
 
         this._scalingMode = this._settings.get_int(Keys.SCALING_MODE);
-        this._fadeInDuration = 500;
         this._blurEffect = {
             name: 'live-engine-blur',
             radius: 0,
             brightness: 0.65,
         };
 
-        this._player = new GstPlayerProcess({
-            playerPath: `${this.path}/player/run.js`,
-            videoPath,
-            scalingMode: this._scalingMode,
-            loop: this._settings.get_boolean(Keys.LOOPED),
-            volume: this._settings.get_int(Keys.AUDIO_VOLUME) / 100,
-            useVideorate: false,
-            framerate: 25,
-            // Use the direct GTK sink to avoid the extra GL conversion
-            // buffers used by the color-accurate path.
-            colorAccurate: false,
-        });
+        this._player = this._createPlayer(videoPath);
 
         try {
             await this._player.run();
@@ -118,72 +124,196 @@ export default class LiveEngineExtension extends Extension {
                 this._stopWallpaper();
                 return;
             }
-        await this._attachWallpaper();
-        this._initPowerManagement();
-        this._initFullscreenPause();
+            await this._attachWallpaper();
+            this._initPowerManagement();
+            this._initFullscreenVisibility();
         } finally {
             this._starting = false;
+            if (this._restartRequested) {
+                this._restartRequested = false;
+                this._restartWallpaper();
+            }
+        }
+    }
+
+    _createPlayer(videoPath) {
+        return new GstPlayerProcess({
+            playerPath: `${this.path}/player/run.js`,
+            videoPath,
+            scalingMode: this._scalingMode,
+            loop: true,
+            volume: 0,
+            useVideorate: true,
+            framerate: 30,
+            // Use the direct GTK sink to avoid the extra GL conversion
+            // buffers used by the color-accurate path.
+            colorAccurate: false,
+        });
+    }
+
+    async _replaceWallpaper(videoPath) {
+        this._starting = true;
+        const nextPlayer = this._createPlayer(videoPath);
+        this._pendingPlayer = nextPlayer;
+        let old = null;
+        try {
+            await nextPlayer.run();
+            const nextWindow = await nextPlayer.waitForWindow(WINDOW_TIMEOUT);
+            if (!this._settings?.get_boolean(Keys.ENABLED) ||
+                videoPath !== this._settings.get_string(Keys.VIDEO_PATH)) {
+                nextPlayer.destroy();
+                return;
+            }
+
+            const nextWindowActor = nextWindow.get_compositor_private();
+            this._prepareWallpaperWindow(nextPlayer, nextWindow, nextWindowActor);
+            old = {
+                player: this._player,
+                window: this._window,
+                windowActor: this._windowActor,
+                backgrounds: this._backgroundActors,
+                overviewBackgrounds: this._overviewBackgroundActors,
+                lockscreenBackgrounds: this._lockscreenBackgroundActors,
+            };
+
+            old.player.pause();
+            this._player = nextPlayer;
+            this._window = nextWindow;
+            this._windowActor = nextWindowActor;
+            this._backgroundActors = [];
+            this._overviewBackgroundActors = [];
+            this._lockscreenBackgroundActors = [];
+            this._retiringWindowActors.add(old.windowActor);
+
+            try {
+                this._createBackgrounds();
+                this._createLockscreenBackgrounds();
+                for (let i = 0; i < old.overviewBackgrounds.length; i++) {
+                    const next = this._overviewBackgroundActors[i];
+                    const parent = old.overviewBackgrounds[i].get_parent();
+                    if (next && parent === next.get_parent())
+                        parent.set_child_below_sibling(old.overviewBackgrounds[i], next);
+                }
+                this._workspaceIntegration?.setSource(this._backgroundActors);
+            } catch (err) {
+                this._destroyBackgrounds();
+                this._destroyOverviewBackgrounds();
+                this._destroyLockscreenBackgrounds();
+                this._player = old.player;
+                this._window = old.window;
+                this._windowActor = old.windowActor;
+                this._backgroundActors = old.backgrounds;
+                this._overviewBackgroundActors = old.overviewBackgrounds;
+                this._lockscreenBackgroundActors = old.lockscreenBackgrounds;
+                this._retiringWindowActors.delete(old.windowActor);
+                this._workspaceIntegration?.setSource(old.backgrounds);
+                nextWindowActor.hide();
+                nextPlayer.destroy();
+                old.player.play();
+                if (this._fullscreenPaused)
+                    old.player.pause();
+                throw err;
+            }
+
+            nextPlayer.play();
+            if (this._fullscreenPaused)
+                nextPlayer.pause();
+            this._fadeInBackgrounds();
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, WALLPAPER_ANIMATION_MS, () => {
+                this._destroyRetiredWallpaper(old);
+                return GLib.SOURCE_REMOVE;
+            });
+        } catch (err) {
+            if (!old)
+                nextPlayer.destroy();
+            if (!this._settings?.get_boolean(Keys.ENABLED))
+                return;
+            throw err;
+        } finally {
+            this._starting = false;
+            if (this._pendingPlayer === nextPlayer)
+                this._pendingPlayer = null;
+            if (this._settings && (this._restartRequested ||
+                videoPath !== this._settings.get_string(Keys.VIDEO_PATH))) {
+                this._restartRequested = false;
+                this._restartWallpaper();
+            }
         }
     }
 
     async _attachWallpaper() {
         this._window = await this._player.waitForWindow(WINDOW_TIMEOUT);
         this._windowActor = this._window.get_compositor_private();
+        this._prepareWallpaperWindow(this._player, this._window, this._windowActor);
 
+        this._createBackgrounds();
+        this._createLockscreenBackgrounds();
+        this._workspaceIntegration = new WorkspaceIntegration();
+        this._workspaceIntegration.enable(this._backgroundActors);
+        this._excludeWallpaperFromWindowActors();
+        this._player.play();
+        this._fadeInBackgrounds();
+        Main.screenShield.connectObject('active-changed', () => {
+            this._syncFullscreenVisibility();
+        }, this);
+        Main.screenShield.connectObject('lock-screen-shown', () => {
+            this._createLockscreenBackgrounds();
+            this._fadeInBackgrounds();
+        }, this);
+        Main.layoutManager.connectObject('monitors-changed', () => {
+            this._createBackgrounds();
+            this._createLockscreenBackgrounds();
+            this._workspaceIntegration?.setSource(this._backgroundActors);
+            this._fadeInBackgrounds();
+        }, this);
+    }
+
+    _prepareWallpaperWindow(player, window, windowActor) {
         try {
-            this._window.hide_from_window_list();
+            window.hide_from_window_list();
         } catch (err) {
             logWarn(`Could not hide helper window from the window list: ${err}`);
         }
 
         try {
-            if (typeof this._window.set_skip_taskbar === 'function')
-                this._window.set_skip_taskbar(true);
+            if (typeof window.set_skip_taskbar === 'function')
+                window.set_skip_taskbar(true);
             else
-                this._window.skip_taskbar = true;
-            if ('skip_pager' in this._window)
-                this._window.skip_pager = true;
+                window.skip_taskbar = true;
+            if ('skip_pager' in window)
+                window.skip_pager = true;
         } catch (err) {
-            logWarn(`Could not hide helper window from the taskbar: ${err}`);
+            logWarn(`Could not hide the helper window from the taskbar: ${err}`);
         }
 
         try {
-            this._window.unmake_fullscreen?.();
+            window.unmake_fullscreen?.();
             if (SHELL_VERSION > 48)
-                this._window.unmaximize();
+                window.unmaximize();
             else
-                this._window.unmaximize(true);
-            this._window.stick?.();
-            this._window.lower?.();
+                window.unmaximize(true);
+            window.stick?.();
+            window.lower?.();
         } catch (err) {
             logWarn(`Could not clear helper window state: ${err}`);
         }
 
-        if (this._player.shouldResize)
-            this._window.move_resize_frame(true, 0, 0, this._player.w, this._player.h);
+        if (player.shouldResize)
+            window.move_resize_frame(true, 0, 0, player.w, player.h);
 
-        const parent = this._windowActor.get_parent();
+        const parent = windowActor.get_parent();
         if (parent)
-            parent.remove_child(this._windowActor);
+            parent.remove_child(windowActor);
 
-        global.stage.add_child(this._windowActor);
-        global.stage.set_child_below_sibling(this._windowActor, null);
-        this._windowActor.opacity = 0;
-
-        this._createBackgrounds();
-        this._workspaceIntegration = new WorkspaceIntegration();
-        this._workspaceIntegration.enable(this._backgroundActors[Main.layoutManager.primaryIndex]);
-        Main.layoutManager.connectObject('monitors-changed', () => {
-            this._createBackgrounds();
-            this._workspaceIntegration?.setSource(
-                this._backgroundActors[Main.layoutManager.primaryIndex]
-            );
-        }, this);
-        this._player.play();
+        global.stage.add_child(windowActor);
+        global.stage.set_child_below_sibling(windowActor, null);
+        windowActor.opacity = 0;
     }
 
     _createBackgrounds() {
         this._destroyBackgrounds();
+        this._destroyOverviewBackgrounds();
+        this._destroyLockscreenBackgrounds();
 
         const backgroundGroup = Main.layoutManager._backgroundGroup;
         if (!backgroundGroup)
@@ -218,13 +348,29 @@ export default class LiveEngineExtension extends Extension {
             this._backgroundActors.push(background);
         }
 
-        for (const background of this._backgroundActors) {
-            background.ease({
-                opacity: 255,
-                duration: this._fadeInDuration,
-                mode: Clutter.AnimationMode.EASE_IN_QUAD,
+        const overviewGroup = Main.layoutManager.overviewGroup;
+        for (const monitor of Main.layoutManager.monitors) {
+            const background = new Clutter.Actor({
+                reactive: false,
+                opacity: 0,
+                x: monitor.x,
+                y: monitor.y,
+                width: monitor.width,
+                height: monitor.height,
+                clip_to_allocation: true,
             });
+            const clone = new Clutter.Clone({source: this._windowActor, reactive: false});
+            background.add_effect(new Shell.BlurEffect({
+                name: 'live-engine-overview-blur',
+                radius: 88,
+                brightness: 0.65,
+            }));
+            background.add_child(clone);
+            this._applyScaling(clone, monitor.width, monitor.height);
+            overviewGroup.insert_child_at_index(background, 0);
+            this._overviewBackgroundActors.push(background);
         }
+
     }
 
     _applyScaling(clone, targetW, targetH) {
@@ -250,6 +396,20 @@ export default class LiveEngineExtension extends Extension {
         }
     }
 
+    _fadeInBackgrounds() {
+        for (const background of [
+            ...this._backgroundActors,
+            ...this._overviewBackgroundActors,
+            ...this._lockscreenBackgroundActors,
+        ]) {
+            background.ease({
+                opacity: 255,
+                duration: WALLPAPER_ANIMATION_MS,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            });
+        }
+    }
+
     _initPowerManagement() {
         this._loginManager = LoginManager.getLoginManager();
         this._loginManager.connectObject('prepare-for-sleep', (_manager, aboutToSleep) => {
@@ -260,7 +420,7 @@ export default class LiveEngineExtension extends Extension {
         }, this);
     }
 
-    _initFullscreenPause() {
+    _initFullscreenVisibility() {
         global.display.connectObject('notify::focus-window', () => {
             this._watchFocusedWindow();
         }, this);
@@ -271,37 +431,25 @@ export default class LiveEngineExtension extends Extension {
         this._focusedWindow?.disconnectObject(this);
         this._focusedWindow = global.display.focus_window;
         this._focusedWindow?.connectObject('notify::fullscreen', () => {
-            this._syncFullscreenPause();
+            this._syncFullscreenVisibility();
         }, this);
-        this._syncFullscreenPause();
+        this._syncFullscreenVisibility();
     }
 
-    _syncFullscreenPause() {
+    _syncFullscreenVisibility() {
         if (!this._player) {
             return;
         }
 
         const focused = global.display.focus_window;
-        const isFullscreen = focused && focused !== this._window &&
+        const isFullscreen = !Main.screenShield.active && focused && focused !== this._window &&
             (focused.is_fullscreen?.() ?? focused.fullscreen);
         if (isFullscreen && !this._fullscreenPaused) {
             this._fullscreenPaused = true;
             this._player.pause();
-            this._animateWallpaper(0);
         } else if (!isFullscreen && this._fullscreenPaused) {
             this._fullscreenPaused = false;
             this._player.play();
-            this._animateWallpaper(255);
-        }
-    }
-
-    _animateWallpaper(opacity) {
-        for (const actor of this._backgroundActors) {
-            actor.ease({
-                opacity,
-                duration: WALLPAPER_ANIMATION_MS,
-                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            });
         }
     }
 
@@ -311,18 +459,100 @@ export default class LiveEngineExtension extends Extension {
         this._backgroundActors = [];
     }
 
+    _destroyOverviewBackgrounds() {
+        for (const background of this._overviewBackgroundActors)
+            background.destroy();
+        this._overviewBackgroundActors = [];
+    }
+
+    _createLockscreenBackgrounds() {
+        this._destroyLockscreenBackgrounds();
+        if (!this._settings?.get_boolean(Keys.LOCKSCREEN_ENABLED) || !this._windowActor)
+            return;
+        const backgroundGroup = Main.screenShield._dialog?._backgroundGroup;
+        if (!backgroundGroup)
+            return;
+
+        for (const monitor of Main.layoutManager.monitors) {
+            const background = new Clutter.Actor({
+                reactive: false,
+                opacity: 0,
+                x: monitor.x,
+                y: monitor.y,
+                width: monitor.width,
+                height: monitor.height,
+                clip_to_allocation: true,
+            });
+            const clone = new Clutter.Clone({
+                source: this._windowActor,
+                reactive: false,
+            });
+            background.add_child(clone);
+            this._applyScaling(clone, monitor.width, monitor.height);
+            backgroundGroup.add_child(background);
+            this._lockscreenBackgroundActors.push(background);
+        }
+    }
+
+    _destroyLockscreenBackgrounds() {
+        for (const background of this._lockscreenBackgroundActors)
+            background.get_parent()?.remove_child(background);
+        for (const background of this._lockscreenBackgroundActors)
+            background.destroy();
+        this._lockscreenBackgroundActors = [];
+    }
+
+    _excludeWallpaperFromWindowActors() {
+        try {
+            this._originalGetWindowActors = global.get_window_actors;
+            this._filteredGetWindowActors = (...args) =>
+                this._originalGetWindowActors.apply(global, args)
+                    .filter(actor => actor !== this._windowActor &&
+                        !this._retiringWindowActors.has(actor));
+            global.get_window_actors = this._filteredGetWindowActors;
+        } catch (err) {
+            logWarn(`Could not exclude the wallpaper from dock window checks: ${err}`);
+        }
+    }
+
+    _restoreWindowActors() {
+        if (global.get_window_actors === this._filteredGetWindowActors)
+            global.get_window_actors = this._originalGetWindowActors;
+        this._originalGetWindowActors = null;
+        this._filteredGetWindowActors = null;
+        this._retiringWindowActors.clear();
+    }
+
+    _destroyRetiredWallpaper(old) {
+        for (const background of [...old.backgrounds, ...old.overviewBackgrounds])
+            background.destroy();
+        for (const background of old.lockscreenBackgrounds) {
+            background.get_parent()?.remove_child(background);
+            background.destroy();
+        }
+        old.windowActor.hide();
+        old.player.destroy();
+        this._retiringWindowActors.delete(old.windowActor);
+    }
+
     _stopWallpaper() {
         Main.layoutManager.disconnectObject(this);
+        Main.screenShield.disconnectObject(this);
         this._loginManager?.disconnectObject(this);
         global.display.disconnectObject(this);
         this._focusedWindow?.disconnectObject(this);
         this._focusedWindow = null;
         this._workspaceIntegration?.destroy();
+        if (this._pendingPlayer && this._pendingPlayer !== this._player)
+            this._pendingPlayer.destroy();
+        this._pendingPlayer = null;
         this._destroyBackgrounds();
-
+        this._destroyOverviewBackgrounds();
+        this._destroyLockscreenBackgrounds();
         if (this._windowActor)
             this._windowActor.hide();
         this._player?.destroy();
+        this._restoreWindowActors();
         this._windowActor = null;
         this._window = null;
         this._player = null;

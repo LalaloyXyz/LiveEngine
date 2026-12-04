@@ -3,9 +3,7 @@ export const Keys = {
 
     VIDEO_PATH: "background-video-path",
     SCALING_MODE: "background-video-scaling-mode",
-    LOOPED: "background-video-looped",
-
-    AUDIO_VOLUME: "background-audio-volume",
+    LOCKSCREEN_ENABLED: "lockscreen-enabled",
 
 };
 

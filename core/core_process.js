@@ -21,6 +21,7 @@ export class GstPlayerProcess {
         this._pid = null;
         this._stdin = null;
         this._window = null;
+        this._windowReject = null;
         this._timeoutId = null;
 
         this.shouldResize = false;
@@ -51,6 +52,7 @@ export class GstPlayerProcess {
 
     async waitForWindow(timeoutMs) {
         return new Promise((resolve, reject) => {
+            this._windowReject = reject;
             global.window_manager.connectObject(
                 'map',
                 (_wm, windowActor) => {
@@ -61,6 +63,7 @@ export class GstPlayerProcess {
                     this._window = win;
                     this.w = win.get_frame_rect().width;
                     this.h = win.get_frame_rect().height;
+                    this._windowReject = null;
                     resolve(win);
                     global.window_manager.disconnectObject(this);
                     this._cleanWinTimeout();
@@ -71,6 +74,7 @@ export class GstPlayerProcess {
             this._timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
                 global.window_manager.disconnectObject(this);
                 this._timeoutId = null;
+                this._windowReject = null;
                 reject(new Error('GstPlayerProcess: timed out waiting for window'));
                 return GLib.SOURCE_REMOVE;
             });
@@ -86,6 +90,7 @@ export class GstPlayerProcess {
 
     play() { this._sendCommand('play'); }
     pause() { this._sendCommand('pause'); }
+    mute() { this._sendCommand('mute'); }
 
     _sendCommand(command) {
         if (!this._stdin)
@@ -102,6 +107,8 @@ export class GstPlayerProcess {
     destroy() {
         this._cleanWinTimeout();
         global.window_manager.disconnectObject(this);
+        this._windowReject?.(new Error('GstPlayerProcess: stopped before window was ready'));
+        this._windowReject = null;
 
         if (this._stdin) {
             try { this._stdin.close(null); } catch (_) {}

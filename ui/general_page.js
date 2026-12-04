@@ -10,22 +10,32 @@ export var GeneralPage = GObject.registerClass(
 class LiveEngineGeneralPage extends Adw.PreferencesPage {
     _init(settings) {
         super._init({
-            title: 'General',
-            icon_name: 'preferences-system-symbolic',
-            name: 'GeneralPage',
+            title: 'Main Screen',
+            icon_name: 'video-display-symbolic',
+            name: 'MainScreenPage',
         });
 
         this._settings = settings;
         this._preview = this._buildPreview();
         this.add(this._preview.group);
 
-        const group = new Adw.PreferencesGroup();
+        const group = new Adw.PreferencesGroup({
+            title: 'Wallpaper',
+            description: 'Choose and control your desktop video wallpaper.',
+        });
         group.add(this._buildEnabledRow());
         group.add(this._buildPathRow());
         group.add(this._buildScalingRow());
-        group.add(this._buildVolumeRow());
-        group.add(this._buildLoopRow());
         this.add(group);
+
+        const lockScreen = new Adw.PreferencesGroup({title: 'Lock Screen'});
+        const lockScreenRow = new Adw.SwitchRow({
+            title: 'Show wallpaper on lock screen',
+            subtitle: 'Use the Main Screen video on the lock screen',
+        });
+        settings.bind(Keys.LOCKSCREEN_ENABLED, lockScreenRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        lockScreen.add(lockScreenRow);
+        this.add(lockScreen);
     }
 
     _buildPreview() {
@@ -41,9 +51,12 @@ class LiveEngineGeneralPage extends Adw.PreferencesPage {
             focusable: false,
             sensitive: false,
         });
+        video.connect('notify::media-stream', () => video.get_media_stream()?.set_muted(true));
         const path = this._settings.get_string(Keys.VIDEO_PATH);
-        if (path)
+        if (path) {
             video.set_filename(path);
+            video.get_media_stream()?.set_muted(true);
+        }
         row.set_child(video);
         group.add(row);
         return {group, video};
@@ -72,36 +85,6 @@ class LiveEngineGeneralPage extends Adw.PreferencesPage {
             this._settings.set_int(Keys.SCALING_MODE, r.selected);
         });
 
-        return row;
-    }
-
-    _buildVolumeRow() {
-        const row = new Adw.SpinRow({
-            title: 'Volume',
-            adjustment: new Gtk.Adjustment({
-                lower: 0,
-                upper: 100,
-                step_increment: 1,
-                value: this._settings.get_int(Keys.AUDIO_VOLUME),
-            }),
-        });
-
-        row.add_suffix(new Gtk.Label({
-            label: '%',
-            valign: Gtk.Align.CENTER,
-            css_classes: ['dim-label'],
-        }));
-
-        row.connect('notify::value', r => {
-            this._settings.set_int(Keys.AUDIO_VOLUME, r.get_value());
-        });
-
-        return row;
-    }
-
-    _buildLoopRow() {
-        const row = new Adw.SwitchRow({ title: 'Loop video' });
-        this._settings.bind(Keys.LOOPED, row, 'active', Gio.SettingsBindFlags.DEFAULT);
         return row;
     }
 
