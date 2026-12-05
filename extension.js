@@ -24,14 +24,21 @@ export default class LiveEngineExtension extends Extension {
     enable() {
         this._resetState();
         this._settings = this.getSettings();
-        this._settings.connectObject(
-            'changed::general-enabled', () => this._syncEnabledState(),
-            'changed::background-video-path', () => this._restartWallpaper(),
-            'changed::background-video-scaling-mode', () => this._updateScalingMode(),
-            'changed::lockscreen-enabled', () => this._createLockscreenBackgrounds(),
-            this,
-        );
-        this._syncEnabledState();
+        const start = () => {
+            this._settings.connectObject(
+                'changed::general-enabled', () => this._syncEnabledState(),
+                'changed::background-video-path', () => this._restartWallpaper(),
+                'changed::background-video-scaling-mode', () => this._updateScalingMode(),
+                'changed::lockscreen-enabled', () => this._createLockscreenBackgrounds(),
+                this,
+            );
+            this._syncEnabledState();
+        };
+
+        if (Main.layoutManager._startingUp)
+            Main.layoutManager.connectObject('startup-complete', start, this);
+        else
+            start();
     }
 
     _resetState() {
@@ -128,6 +135,9 @@ export default class LiveEngineExtension extends Extension {
             await this._attachWallpaper();
             this._initPowerManagement();
             this._initFullscreenVisibility();
+        } catch (err) {
+            this._stopWallpaper();
+            logError(err);
         } finally {
             this._starting = false;
             if (this._restartRequested) {

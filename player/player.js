@@ -71,6 +71,7 @@ export default class PlayerMulti {
         } catch(e) {
             logError(e, 'PlayerMulti: failed to activate');
             this._cleanup();
+            this._app.quit();
         }
     }
 

@@ -222,7 +222,12 @@ export default class Pipeline {
     }
 
     preroll() {
-        this._pipeline.set_state(Gst.State.PAUSED);
+        if (this._pipeline.set_state(Gst.State.PAUSED) === Gst.StateChangeReturn.FAILURE)
+            throw new Error('Failed to start video preroll');
+
+        const [result, state] = this._pipeline.get_state(5 * Gst.SECOND);
+        if (result === Gst.StateChangeReturn.FAILURE || state !== Gst.State.PAUSED)
+            throw new Error('Video did not finish prerolling');
     }
 
     play() {

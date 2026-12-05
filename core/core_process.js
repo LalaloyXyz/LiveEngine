@@ -122,7 +122,6 @@ export class GstPlayerProcess {
         }
 
         if (this._window) {
-            this._window.kill();
             this._window = null;
         }
     }
