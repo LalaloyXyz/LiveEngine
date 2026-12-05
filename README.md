@@ -24,7 +24,7 @@
 
 <br><br>
 
-<img src="https://extensions.gnome.org/extension-data/screenshots/screenshot_10873.gif" alt="Live Engine preview">
+<img src="https://extensions.gnome.org/extension-data/screenshots/screenshot_10873_mtS3NZe.gif" alt="Live Engine preview">
 
 </div>
 
